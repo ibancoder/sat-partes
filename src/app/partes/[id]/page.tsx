@@ -19,10 +19,15 @@ type ParteDetalle = {
   fecha_creacion: string;
   fecha_cierre: string | null;
   cliente_id: string;
+  cliente_nombre: string | null;
+  cliente_nif: string | null;
+  cliente_direccion: string | null;
+  cliente_telefono: string | null;
 };
 
 type Cliente = {
   nombre: string;
+  nif: string | null;
   direccion: string | null;
   telefono: string | null;
   email: string | null;
@@ -63,6 +68,17 @@ export default function DetalleParte({
   const [error, setError] = useState("");
   const [parte, setParte] = useState<ParteDetalle | null>(null);
   const [cliente, setCliente] = useState<Cliente | null>(null);
+  const [mostrarEnvio, setMostrarEnvio] = useState(false);
+  const [cargandoCorreos, setCargandoCorreos] = useState(false);
+  const [correosGuardados, setCorreosGuardados] = useState<
+    { email: string; es_principal: boolean }[]
+  >([]);
+  const [seleccionados, setSeleccionados] = useState<string[]>([]);
+  const [correoManual, setCorreoManual] = useState("");
+  const [errorEnvio, setErrorEnvio] = useState("");
+  const [mensajeEnvio, setMensajeEnvio] = useState("");
+  const [enviando, setEnviando] = useState(false);
+  const envioEnCurso = useRef(false);
   const [jornadas, setJornadas] = useState<Jornada[]>([]);
 
   const [jornadaEditando, setJornadaEditando] = useState<
@@ -129,7 +145,7 @@ export default function DetalleParte({
         const { data: datosParte, error: errorParte } = await supabase
           .from("partes")
           .select(
-            "id, owner_id,numero, tecnico, direccion_intervencion, descripcion, estado, fecha_creacion,fecha_cierre, cliente_id",
+            "id, owner_id,numero, tecnico, direccion_intervencion, descripcion, estado, fecha_creacion,fecha_cierre, cliente_id, cliente_nombre, cliente_nif, cliente_direccion, cliente_telefono",
           )
           .eq("id", id)
           .single();
@@ -143,7 +159,7 @@ export default function DetalleParte({
         ] = await Promise.all([
           supabase
             .from("clientes")
-            .select("nombre, direccion, telefono, email")
+            .select("nombre, nif, direccion, telefono, email")
             .eq("id", datosParte.cliente_id)
             .single(),
           supabase
@@ -164,7 +180,19 @@ export default function DetalleParte({
         if (!activo) return;
 
         setParte(datosParte);
-        setCliente(datosCliente);
+        // El nombre identifica los partes creados con copia histórica.
+        // No sustituir campos históricos nulos por datos actuales de la ficha.
+        setCliente(
+          datosParte.cliente_nombre !== null
+            ? {
+                nombre: datosParte.cliente_nombre,
+                nif: datosParte.cliente_nif,
+                direccion: datosParte.cliente_direccion,
+                telefono: datosParte.cliente_telefono,
+                email: datosCliente.email,
+              }
+            : datosCliente,
+        );
         setJornadas((datosJornadas ?? []) as Jornada[]);
         setMateriales((datosMateriales ?? []) as Material[]);
       } catch (e) {
@@ -639,7 +667,9 @@ export default function DetalleParte({
       if (errorEstado) throw errorEstado;
 
       setParte((anterior) =>
-        anterior ? { ...anterior, estado: "firmado" } : anterior,
+        anterior
+          ? { ...anterior, estado: "firmado", fecha_cierre: fechaFirma }
+          : anterior,
       );
 
       setFirmasGuardadas(true);
@@ -741,25 +771,129 @@ export default function DetalleParte({
     }
   }
 
-  async function enviarCopiaCliente() {
-    if (!parte || !cliente?.email) {
-      setError("No se ha cargado el parte o el cliente no tiene email.");
-      return;
-    }
+  function emailValido(email: string) {
+    return (
+      email.length <= 254 &&
+      /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(
+        email,
+      )
+    );
+  }
 
-    if (parte.estado !== "firmado") {
-      setError("Solo se pueden enviar partes firmados.");
+  async function abrirEnvio() {
+    if (
+      !parte ||
+      parte.estado !== "firmado" ||
+      envioEnCurso.current ||
+      cargandoCorreos
+    )
       return;
-    }
-    setError("");
-    setMensajeFirmas("");
-
+    setMostrarEnvio(true);
+    setCargandoCorreos(true);
+    setErrorEnvio("");
+    setMensajeEnvio("");
+    setCorreoManual("");
+    setSeleccionados([]);
+    setCorreosGuardados([]);
     try {
-      const pdfBlob = await obtenerPDF();
+      const { data, error } = await supabase
+        .from("clientes")
+        .select("email, cliente_emails(email, es_principal)")
+        .eq("id", parte.cliente_id)
+        .single();
+      if (error || !data)
+        throw new Error("No se pudieron consultar los correos guardados.");
+      const lista = (data.cliente_emails ?? []).map((c) => ({
+        ...c,
+        email: c.email.trim(),
+      }));
+      if (!lista.length && data.email)
+        lista.push({ email: data.email.trim(), es_principal: true });
+      lista.sort(
+        (a, b) =>
+          Number(b.es_principal) - Number(a.es_principal) ||
+          a.email.localeCompare(b.email),
+      );
+      setCorreosGuardados(lista);
+      const principal = lista.find(
+        (c) => c.es_principal && emailValido(c.email),
+      );
+      setSeleccionados(principal ? [principal.email] : []);
+    } catch (e) {
+      setErrorEnvio(
+        e instanceof Error
+          ? e.message
+          : "No se pudieron consultar los correos.",
+      );
+    } finally {
+      setCargandoCorreos(false);
+    }
+  }
 
+  function alternarCorreo(email: string) {
+    setErrorEnvio("");
+    if (seleccionados.some((c) => c.toLowerCase() === email.toLowerCase())) {
+      setSeleccionados((prev) =>
+        prev.filter((c) => c.toLowerCase() !== email.toLowerCase()),
+      );
+    } else if (!emailValido(email)) {
+      setErrorEnvio("La dirección no es válida.");
+    } else if (seleccionados.length >= 20) {
+      setErrorEnvio("Máximo 20 destinatarios.");
+    } else {
+      setSeleccionados((prev) => [...prev, email]);
+    }
+  }
+
+  function agregarCorreoManual() {
+    const email = correoManual.trim();
+    if (!emailValido(email)) {
+      setErrorEnvio("Introduce una dirección válida.");
+      return;
+    }
+    if (seleccionados.some((c) => c.toLowerCase() === email.toLowerCase())) {
+      setErrorEnvio("Este correo ya está seleccionado.");
+      return;
+    }
+    if (seleccionados.length >= 20) {
+      setErrorEnvio("Máximo 20 destinatarios.");
+      return;
+    }
+    setSeleccionados((prev) => [...prev, email]);
+    setCorreoManual("");
+    setErrorEnvio("");
+  }
+
+  async function enviarCopiaCliente() {
+    if (
+      !parte ||
+      parte.estado !== "firmado" ||
+      envioEnCurso.current ||
+      cargandoCorreos
+    )
+      return;
+    if (correoManual.trim()) {
+      setErrorEnvio("Añade o borra el correo manual antes de enviar.");
+      return;
+    }
+    if (
+      !seleccionados.length ||
+      seleccionados.length > 20 ||
+      seleccionados.some((c) => !emailValido(c))
+    ) {
+      setErrorEnvio("Selecciona entre 1 y 20 destinatarios válidos.");
+      return;
+    }
+    envioEnCurso.current = true;
+    setEnviando(true);
+    setErrorEnvio("");
+    setMensajeEnvio("");
+    try {
       const formulario = new FormData();
       formulario.append("parteId", parte.id);
-      formulario.append("pdf", pdfBlob, `Parte-${parte.numero}.pdf`);
+      seleccionados.forEach((email) =>
+        formulario.append("destinatarios", email),
+      );
 
       const { data: sesion } = await supabase.auth.getSession();
       const token = sesion?.session?.access_token;
@@ -783,13 +917,22 @@ export default function DetalleParte({
           resultado.error || "No se pudo enviar el parte al cliente.",
         );
       }
-      setMensajeFirmas("Parte enviado correctamente al cliente.");
-    } catch (e) {
-      setError(
-        e instanceof Error
-          ? `No se pudo enviar el parte al cliente: ${e.message}`
-          : "No se pudo enviar el parte al cliente.",
+      const rechazados = Array.isArray(resultado.rechazados)
+        ? resultado.rechazados.join(", ")
+        : "";
+      setMensajeEnvio(
+        (resultado.mensaje || "Correo enviado.") +
+          (rechazados ? ` Destinatarios rechazados: ${rechazados}` : ""),
       );
+      setMostrarEnvio(false);
+    } catch (e) {
+      setErrorEnvio(
+        (e instanceof Error ? e.message : "No se pudo confirmar el envío.") +
+          " Comprueba Enviados antes de repetir el envío.",
+      );
+    } finally {
+      envioEnCurso.current = false;
+      setEnviando(false);
     }
   }
   const parteFirmado = parte?.estado === "firmado";
@@ -813,8 +956,14 @@ export default function DetalleParte({
             </button>
             <button
               type="button"
-              onClick={() => void enviarCopiaCliente()}
-              disabled={!parte || parte.estado !== "firmado" || !cliente?.email}
+              onClick={() => void abrirEnvio()}
+              disabled={
+                cargando ||
+                !parte ||
+                parte.estado !== "firmado" ||
+                enviando ||
+                mostrarEnvio
+              }
               className="mt-3 ml-2 rounded-lg bg-green-600 px-4 py-2 text-sm font-semibold text-white hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Enviar copia al cliente
@@ -831,6 +980,157 @@ export default function DetalleParte({
       </header>
 
       <div className="mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6 sm:py-8">
+        {mensajeEnvio && (
+          <p role="status" className="rounded-xl bg-blue-50 p-4 text-blue-900">
+            {mensajeEnvio}
+          </p>
+        )}
+        {mostrarEnvio && parte && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="titulo-envio"
+              className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-5 shadow-xl"
+            >
+              <h2 id="titulo-envio" className="text-xl font-bold">
+                Enviar copia al cliente
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Parte {parte.numero}
+              </p>
+              <fieldset
+                disabled={enviando || cargandoCorreos}
+                className="mt-4 space-y-3"
+              >
+                <legend className="font-semibold">
+                  Destinatarios guardados
+                </legend>
+                {cargandoCorreos ? (
+                  <p>Cargando correos...</p>
+                ) : correosGuardados.length === 0 ? (
+                  <p className="text-sm text-slate-600">
+                    No hay correos guardados disponibles. Puedes añadir uno
+                    manualmente.
+                  </p>
+                ) : (
+                  correosGuardados.map((c) => (
+                    <label
+                      key={c.email}
+                      className="flex items-center gap-2 rounded-lg border p-3"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={seleccionados.some(
+                          (e) => e.toLowerCase() === c.email.toLowerCase(),
+                        )}
+                        onChange={() => alternarCorreo(c.email)}
+                      />
+                      <span className="min-w-0 break-all">
+                        {c.email}{" "}
+                        {c.es_principal && (
+                          <span className="text-xs text-slate-500">
+                            (Principal)
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                  ))
+                )}
+                <label className="block font-semibold" htmlFor="correo-manual">
+                  Añadir otro destinatario
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    id="correo-manual"
+                    type="email"
+                    value={correoManual}
+                    onChange={(e) => setCorreoManual(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        agregarCorreoManual();
+                      }
+                    }}
+                    placeholder="correo@empresa.com"
+                    className="min-w-0 flex-1 rounded-lg border p-2"
+                  />
+                  <button
+                    type="button"
+                    onClick={agregarCorreoManual}
+                    className="rounded-lg bg-blue-700 px-3 py-2 text-white"
+                  >
+                    Añadir
+                  </button>
+                </div>
+                {seleccionados
+                  .filter(
+                    (e) =>
+                      !correosGuardados.some(
+                        (c) => c.email.toLowerCase() === e.toLowerCase(),
+                      ),
+                  )
+                  .map((email) => (
+                    <div
+                      key={email}
+                      className="flex items-center justify-between gap-2 rounded-lg border p-2"
+                    >
+                      <span className="break-all">{email}</span>
+                      <button
+                        type="button"
+                        onClick={() => alternarCorreo(email)}
+                        className="text-red-700"
+                      >
+                        Quitar
+                      </button>
+                    </div>
+                  ))}
+              </fieldset>
+              <p className="mt-4 break-all rounded-lg bg-slate-100 p-3 text-sm">
+                Adjunto: Parte-{parte.numero}.pdf
+              </p>
+              <p className="mt-2 text-sm">
+                Destinatarios seleccionados: {seleccionados.length}
+              </p>
+              <p className="mt-2 text-xs text-slate-600">
+                Los destinatarios podrán ver las demás direcciones
+                seleccionadas.
+              </p>
+              {errorEnvio && (
+                <p
+                  role="alert"
+                  className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-800"
+                >
+                  {errorEnvio}
+                </p>
+              )}
+              <div className="mt-5 flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={enviando || cargandoCorreos}
+                  onClick={() => setMostrarEnvio(false)}
+                  className="rounded-lg border px-4 py-2 disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    enviando ||
+                    cargandoCorreos ||
+                    !seleccionados.length ||
+                    !!correoManual.trim()
+                  }
+                  onClick={() => void enviarCopiaCliente()}
+                  className="rounded-lg bg-green-700 px-4 py-2 font-semibold text-white disabled:opacity-50"
+                >
+                  {enviando ? "Enviando..." : "Enviar correo"}
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
         {cargando && (
           <div className="rounded-2xl bg-white p-6 text-slate-600 shadow-sm">
             Cargando parte de trabajo...
@@ -890,6 +1190,16 @@ export default function DetalleParte({
                     CLIENTE
                   </h3>
                   <p className="mt-1 font-medium">{cliente?.nombre ?? "—"}</p>
+                  {cliente?.nif && (
+                    <p className="mt-1 text-sm text-slate-600">
+                      NIF/CIF: {cliente.nif}
+                    </p>
+                  )}
+                  {cliente?.direccion && (
+                    <p className="mt-1 text-sm text-slate-600">
+                      Dirección fiscal: {cliente.direccion}
+                    </p>
+                  )}
                   {cliente?.telefono && (
                     <p className="mt-1 text-sm text-slate-600">
                       Teléfono: {cliente.telefono}
@@ -897,7 +1207,7 @@ export default function DetalleParte({
                   )}
                   {cliente?.email && (
                     <p className="mt-1 break-all text-sm text-slate-600">
-                      Email: {cliente.email}
+                      Email actual de contacto: {cliente.email}
                     </p>
                   )}
                 </div>

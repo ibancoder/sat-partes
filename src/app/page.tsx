@@ -11,6 +11,17 @@ type Jornada = {
   horas: string;
 };
 
+type ClienteCartera = {
+  id: string;
+  owner_id: string;
+  nombre: string;
+  nif: string | null;
+  direccion: string | null;
+  telefono: string | null;
+  email: string | null;
+  cliente_emails: { email: string; es_principal: boolean }[];
+};
+
 type Parte = {
   id: string;
   numero: string;
@@ -42,6 +53,30 @@ export default function Home() {
   const [mostrarFormulario, setMostrarFormulario] = useState(false);
   const [partes, setPartes] = useState<Parte[]>([]);
   const [cliente, setCliente] = useState("");
+  const [cartera, setCartera] = useState<ClienteCartera[]>([]);
+  const [modoCliente, setModoCliente] = useState<"existente" | "nuevo">(
+    "existente",
+  );
+  const [clienteId, setClienteId] = useState("");
+  const [buscarCliente, setBuscarCliente] = useState("");
+  const [nif, setNif] = useState("");
+  const [direccionFiscal, setDireccionFiscal] = useState("");
+  const [telefono, setTelefono] = useState("");
+  const [cargandoClientes, setCargandoClientes] = useState(false);
+  const [carteraLista, setCarteraLista] = useState(false);
+  const seleccionado = cartera.find((c) => c.id === clienteId);
+  const coincidencias = cartera.filter((c) =>
+    [
+      c.nombre,
+      c.nif,
+      c.direccion,
+      c.telefono,
+      c.email,
+      ...c.cliente_emails.map((e) => e.email),
+    ].some((v) =>
+      (v ?? "").toLowerCase().includes(buscarCliente.trim().toLowerCase()),
+    ),
+  );
   const [clienteEmail, setClienteEmail] = useState("");
   const [direccion, setDireccion] = useState("");
   const [tecnico, setTecnico] = useState("");
@@ -75,7 +110,7 @@ export default function Home() {
       const { data, error: errorPartes } = await supabase
         .from("partes")
         .select(
-          "id, numero, tecnico, direccion_intervencion, descripcion, estado, fecha_creacion, cliente_id",
+          "id, numero, tecnico, direccion_intervencion, descripcion, estado, fecha_creacion, cliente_id, cliente_nombre",
         )
         .order("fecha_creacion", { ascending: false });
 
@@ -111,7 +146,7 @@ export default function Home() {
           return {
             id: p.id,
             numero: p.numero,
-            cliente: datosCliente.nombre,
+            cliente: p.cliente_nombre ?? datosCliente.nombre,
             direccion: p.direccion_intervencion ?? "",
             tecnico: p.tecnico,
             trabajos: p.descripcion ?? "",
@@ -276,7 +311,47 @@ export default function Home() {
     }
   }
 
+  async function cargarCartera() {
+    setCargandoClientes(true);
+    setCarteraLista(false);
+    try {
+      const { data, error } = await supabase
+        .from("clientes")
+        .select(
+          "id, owner_id, nombre, nif, direccion, telefono, email, cliente_emails(email, es_principal)",
+        )
+        .order("nombre");
+      if (error) throw error;
+      setCartera(data ?? []);
+      setCarteraLista(true);
+    } catch {
+      setError("No se ha podido cargar la cartera. Vuelve a intentarlo.");
+    } finally {
+      setCargandoClientes(false);
+    }
+  }
+
+  function cambiarModo(modo: "existente" | "nuevo") {
+    setModoCliente(modo);
+    setClienteId("");
+    setBuscarCliente("");
+    setCliente("");
+    setNif("");
+    setDireccionFiscal("");
+    setTelefono("");
+    setClienteEmail("");
+    setDireccion("");
+  }
+
+  function seleccionarCliente(c: ClienteCartera) {
+    setClienteId(c.id);
+    setCliente(c.nombre);
+    setDireccion(c.direccion ?? "");
+  }
+
   function nuevoParte() {
+    cambiarModo("existente");
+    void cargarCartera();
     setCliente("");
     setClienteEmail("");
     setDireccion("");
@@ -290,6 +365,31 @@ export default function Home() {
   }
 
   async function guardarParte() {
+    if (guardando || !rol || !carteraLista) return;
+    if (modoCliente === "existente" && !seleccionado) {
+      setError("Selecciona un cliente de la cartera.");
+      return;
+    }
+    if (
+      modoCliente === "nuevo" &&
+      clienteEmail.trim() &&
+      !/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(clienteEmail.trim())
+    ) {
+      setError("Introduce un correo electrónico válido.");
+      return;
+    }
+    if (
+      modoCliente === "nuevo" &&
+      nif.trim() &&
+      cartera.some(
+        (c) => c.nif?.trim().toUpperCase() === nif.trim().toUpperCase(),
+      )
+    ) {
+      setError(
+        "Ya existe un cliente con ese NIF/CIF. Selecciónalo en la cartera.",
+      );
+      return;
+    }
     if (!cliente.trim() || !direccion.trim() || !tecnico.trim()) {
       setError("Completa el cliente, la dirección y el técnico.");
       return;
@@ -326,18 +426,42 @@ export default function Home() {
     setMensaje("");
 
     try {
-      // Crear el cliente asociado a este parte.
-      const { data: nuevoCliente, error: errorCliente } = await supabase
-        .from("clientes")
-        .insert({
-          nombre: cliente.trim(),
-          email: clienteEmail.trim() || null,
-          direccion: direccion.trim(),
-        })
-        .select("id")
-        .single();
-
-      if (errorCliente) throw errorCliente;
+      let ficha = seleccionado;
+      if (modoCliente === "nuevo") {
+        const { data: nuevoCliente, error: errorCliente } = await supabase
+          .from("clientes")
+          .insert({
+            nombre: cliente.trim(),
+            nif: nif.trim().toUpperCase() || null,
+            direccion: direccionFiscal.trim(),
+            telefono: telefono.trim() || null,
+            email: clienteEmail.trim() || null,
+          })
+          .select("id, owner_id, nombre, nif, direccion, telefono, email")
+          .single();
+        if (errorCliente) throw errorCliente;
+        ficha = { ...nuevoCliente, cliente_emails: [] };
+        // Reutilizar la ficha si un paso posterior falla.
+        setCartera((prev) => [...prev, ficha!]);
+        setClienteId(ficha.id);
+        setModoCliente("existente");
+        if (clienteEmail.trim()) {
+          const { error: errorCorreo } = await supabase
+            .from("cliente_emails")
+            .insert({
+              cliente_id: ficha.id,
+              owner_id: ficha.owner_id,
+              email: clienteEmail.trim(),
+              es_principal: true,
+            });
+          if (errorCorreo) {
+            throw new Error(
+              "Cliente creado, pero no se pudo guardar su correo. Revísalo en Clientes antes de continuar.",
+            );
+          }
+        }
+      }
+      if (!ficha) throw new Error("Selecciona un cliente.");
 
       // Número único provisional para evitar depender del contador visual.
       const numero = `PT-${fechaHoy().replaceAll("-", "")}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
@@ -346,7 +470,11 @@ export default function Home() {
         .from("partes")
         .insert({
           numero,
-          cliente_id: nuevoCliente.id,
+          cliente_id: ficha.id,
+          cliente_nombre: ficha.nombre,
+          cliente_nif: ficha.nif,
+          cliente_direccion: ficha.direccion,
+          cliente_telefono: ficha.telefono,
           direccion_intervencion: direccion.trim(),
           tecnico: tecnico.trim(),
           descripcion: trabajos.trim(),
@@ -512,12 +640,22 @@ export default function Home() {
             <p className="text-sm text-slate-300">Teletecnics - Tube Systems</p>
             <h1 className="text-2xl font-bold">SAT · Partes de trabajo</h1>
           </div>
-          <button
-            onClick={cerrarSesion}
-            className="rounded-lg bg-slate-700 px-4 py-2 text-sm hover:bg-slate-600"
-          >
-            Cerrar sesión
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/clientes"
+              className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800"
+            >
+              Clientes
+            </Link>
+
+            <button
+              onClick={cerrarSesion}
+              className="rounded-lg bg-slate-700 px-4 py-2 text-sm hover:bg-slate-600"
+            >
+              Cerrar sesión
+            </button>
+          </div>
         </div>
       </header>
 
@@ -697,17 +835,123 @@ export default function Home() {
               <h3 className="text-lg font-bold">Datos generales</h3>
 
               <div className="grid gap-4 sm:grid-cols-2">
-                <label className="block text-sm font-medium">
-                  Cliente *
-                  <input
-                    value={cliente}
-                    onChange={(e) => setCliente(e.target.value)}
-                    required
-                    placeholder="Nombre del cliente"
-                    className="mt-2 w-full rounded-lg border border-slate-300 p-3 text-base"
-                  />
-                </label>
-
+                <div className="space-y-3 sm:col-span-2">
+                  <div className="flex flex-wrap gap-2">
+                    {(["existente", "nuevo"] as const).map((modo) => (
+                      <button
+                        key={modo}
+                        type="button"
+                        disabled={guardando || !carteraLista}
+                        onClick={() => cambiarModo(modo)}
+                        className={`rounded-lg border px-4 py-2 ${modoCliente === modo ? "bg-blue-700 text-white" : "bg-white"}`}
+                      >
+                        {modo === "existente"
+                          ? "Cliente existente"
+                          : "Nuevo cliente"}
+                      </button>
+                    ))}
+                  </div>
+                  {cargandoClientes ? (
+                    <p>Cargando clientes...</p>
+                  ) : !carteraLista ? (
+                    <button type="button" onClick={() => void cargarCartera()}>
+                      Reintentar carga de clientes
+                    </button>
+                  ) : modoCliente === "existente" ? (
+                    <>
+                      <label className="block text-sm font-medium">
+                        Buscar cliente
+                        <input
+                          value={buscarCliente}
+                          disabled={guardando}
+                          onChange={(e) => setBuscarCliente(e.target.value)}
+                          placeholder="Nombre, NIF/CIF, dirección, teléfono o email"
+                          className="mt-2 w-full rounded-lg border border-slate-300 p-3"
+                        />
+                      </label>
+                      <div className="max-h-60 space-y-2 overflow-y-auto">
+                        {coincidencias.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            disabled={guardando}
+                            onClick={() => seleccionarCliente(c)}
+                            className={`block w-full rounded-lg border p-3 text-left ${clienteId === c.id ? "border-blue-700 bg-blue-50" : "border-slate-200"}`}
+                          >
+                            <span className="block font-semibold">
+                              {c.nombre}
+                            </span>
+                            <span className="block text-sm text-slate-600">
+                              {[c.nif, c.direccion].filter(Boolean).join(" · ")}
+                            </span>
+                          </button>
+                        ))}
+                        {!coincidencias.length && (
+                          <p>No se han encontrado clientes.</p>
+                        )}
+                      </div>
+                      {seleccionado && (
+                        <div className="rounded-lg bg-blue-50 p-3 text-sm">
+                          <p className="font-bold">
+                            Cliente seleccionado: {seleccionado.nombre}
+                          </p>
+                          <p>NIF/CIF: {seleccionado.nif || "—"}</p>
+                          <p>
+                            Dirección fiscal: {seleccionado.direccion || "—"}
+                          </p>
+                          <p>Teléfono: {seleccionado.telefono || "—"}</p>
+                          {seleccionado.cliente_emails.map((c) => (
+                            <p key={c.email}>
+                              {c.email}
+                              {c.es_principal ? " (Principal)" : ""}
+                            </p>
+                          ))}
+                          {!seleccionado.cliente_emails.length &&
+                            seleccionado.email && <p>{seleccionado.email}</p>}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      {[
+                        {
+                          label: "Nombre del cliente *",
+                          value: cliente,
+                          set: setCliente,
+                        },
+                        { label: "NIF / CIF", value: nif, set: setNif },
+                        {
+                          label: "Dirección fiscal",
+                          value: direccionFiscal,
+                          set: setDireccionFiscal,
+                        },
+                        {
+                          label: "Teléfono",
+                          value: telefono,
+                          set: setTelefono,
+                        },
+                        {
+                          label: "Correo electrónico",
+                          value: clienteEmail,
+                          set: setClienteEmail,
+                        },
+                      ].map((campo) => (
+                        <label
+                          key={campo.label}
+                          className="block text-sm font-medium"
+                        >
+                          {campo.label}
+                          <input
+                            value={campo.value}
+                            disabled={guardando}
+                            onChange={(e) => campo.set(e.target.value)}
+                            className="mt-2 w-full rounded-lg border border-slate-300 p-3"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <label className="block text-sm font-medium">
                   Técnico *
                   <input
@@ -719,19 +963,11 @@ export default function Home() {
                   />
                 </label>
 
-                <label className="block text-sm font-medium">
-                  Email del cliente
-                  <input
-                    type="email"
-                    value={clienteEmail}
-                    onChange={(e) => setClienteEmail(e.target.value)}
-                    placeholder="correo@cliente.com"
-                    className="mt-2 w-full rounded-lg border border-slate-300 p-3 text-base"
-                  />
-                </label>
-
                 <label className="block text-sm font-medium sm:col-span-2">
                   Dirección de intervención *
+                  <span className="block text-xs text-slate-500">
+                    No modifica la dirección fiscal del cliente.
+                  </span>
                   <input
                     value={direccion}
                     onChange={(e) => setDireccion(e.target.value)}
@@ -859,7 +1095,7 @@ export default function Home() {
 
               <button
                 type="button"
-                disabled={guardando}
+                disabled={guardando || !carteraLista || !rol}
                 onClick={() => void guardarParte()}
                 className="w-full rounded-xl bg-blue-700 px-5 py-4 font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
